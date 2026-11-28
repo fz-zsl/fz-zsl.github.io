@@ -259,6 +259,42 @@
   .toast-text strong { font-size: 17px; color: #4a5b54; letter-spacing: .02em; }
   .toast-text span { font-size: 11px; line-height: 1.5; color: var(--muted); }
 
+  /* 图片预加载遮罩：全部图片就绪后才开始游戏 */
+  .loading {
+    position: absolute;
+    inset: 0;
+    z-index: 20;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+    border-radius: inherit;
+    background: rgba(234, 236, 230, .94);
+    backdrop-filter: blur(9px);
+    -webkit-backdrop-filter: blur(9px);
+    opacity: 1;
+    transition: opacity .42s ease;
+  }
+  .loading.hide { opacity: 0; pointer-events: none; }
+  .loading-inner { width: 100%; max-width: 280px; text-align: center; }
+  .spinner {
+    width: 42px;
+    height: 42px;
+    margin: 0 auto 16px;
+    border: 3px solid rgba(125, 154, 145, .25);
+    border-top-color: var(--accent);
+    border-radius: 50%;
+    animation: spin 1s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .loading-text { margin: 0 0 14px; font-size: 15px; font-weight: 600; letter-spacing: .04em; color: #4a5b54; }
+  .progress { width: 100%; height: 6px; border-radius: 99px; background: rgba(125, 154, 145, .22); overflow: hidden; }
+  .progress-bar { height: 100%; width: 0; border-radius: 99px; background: var(--accent); transition: width .25s ease; }
+  .loading-sub { margin: 10px 0 0; font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .loading.error .spinner, .loading.error .progress { display: none; }
+  .loading .btn { margin-top: 16px; }
+  .loading .btn[hidden] { display: none; }
+
   .hints {
     display: flex;
     align-items: center;
@@ -318,6 +354,15 @@
 
     <div class="board-wrap">
       <div class="board" id="board">
+        <div class="loading" id="loading">
+          <div class="loading-inner">
+            <div class="spinner"></div>
+            <p class="loading-text" id="loadingText">游戏加载中……宽宽啦~</p>
+            <div class="progress"><div class="progress-bar" id="progressBar"></div></div>
+            <p class="loading-sub" id="loadingSub">0 / 11</p>
+            <button class="btn" id="retryBtn" type="button" hidden>重新加载</button>
+          </div>
+        </div>
         <div class="toast" id="toast" role="status" aria-live="polite">
           <div class="toast-icon" id="toastIcon">🏆</div>
           <div class="toast-text">
@@ -346,10 +391,9 @@
     512: 'figs/512.jpg', 1024: 'figs/1024.jpg', 2048: 'figs/2048.png'
   };
 
-  // 预加载图片，避免翻转时闪烁
-  Object.keys(IMAGES).forEach(function (k) { var im = new Image(); im.src = IMAGES[k]; });
+  var resolvedSrc = {}; // 数值 -> 成功加载并解码后的图片地址（重试时可能带查询参数）
 
-  function imageFor(value) { return IMAGES[value] || IMAGES[2048]; }
+  function imageFor(value) { return resolvedSrc[value] || IMAGES[value] || IMAGES[2048]; }
 
   var DIRS = {
     left:  { dr: 0,  dc: -1 },
@@ -367,9 +411,94 @@
   var toastTitle = document.getElementById('toastTitle');
   var toastDesc = document.getElementById('toastDesc');
   var toastTimer = null;
+  var loadingEl = document.getElementById('loading');
+  var loadingText = document.getElementById('loadingText');
+  var loadingSub = document.getElementById('loadingSub');
+  var progressBar = document.getElementById('progressBar');
+  var retryBtn = document.getElementById('retryBtn');
+  var TOTAL_IMAGES = Object.keys(IMAGES).length;
 
   var grid, tiles, nextId, score, best, busy, gameOver, won, generation = 0;
   var touchStart = null;
+  var ready = false;
+
+  // ---- 图片预加载：全部解码完成后才开局 ----
+  function loadImage(src) {
+    return new Promise(function (resolve, reject) {
+      var img = new Image();
+      var settled = false;
+      function ok() {
+        if (settled) return;
+        settled = true;
+        if (img.decode) img.decode().then(function () { resolve(img); }, function () { resolve(img); });
+        else resolve(img);
+      }
+      function fail() {
+        if (settled) return;
+        settled = true;
+        reject(new Error(src));
+      }
+      img.onload = ok;
+      img.onerror = fail;
+      img.src = src;
+      if (img.complete && img.naturalWidth > 0) ok(); // 命中缓存
+    });
+  }
+
+  function loadWithRetry(src, attempt) {
+    var url = attempt ? src + (src.indexOf('?') === -1 ? '?' : '&') + 'r=' + attempt : src;
+    return loadImage(url).catch(function () {
+      if (attempt < 2) return loadWithRetry(src, attempt + 1);
+      throw new Error(src);
+    });
+  }
+
+  function preloadAll() {
+    var done = 0;
+    var jobs = Object.keys(IMAGES).map(function (key) {
+      var value = Number(key);
+      return loadWithRetry(IMAGES[key], 0).then(function (img) {
+        resolvedSrc[value] = img.src;
+        done++;
+        progressBar.style.width = (done / TOTAL_IMAGES * 100) + '%';
+        loadingSub.textContent = done + ' / ' + TOTAL_IMAGES;
+      });
+    });
+    return Promise.all(jobs);
+  }
+
+  function boot() {
+    ready = false;
+    retryBtn.hidden = true;
+    loadingEl.style.display = '';
+    loadingEl.className = 'loading';
+    loadingText.textContent = '游戏加载中……宽宽啦~';
+    loadingSub.textContent = '0 / ' + TOTAL_IMAGES;
+    progressBar.style.width = '0%';
+
+    var timedOut = false;
+    var guard = new Promise(function (_, reject) {
+      setTimeout(function () { timedOut = true; reject(new Error('timeout')); }, 25000);
+    });
+
+    Promise.race([preloadAll(), guard]).then(function () {
+      loadingEl.classList.add('hide');
+      ready = true;
+      init();
+      setTimeout(function () { loadingEl.style.display = 'none'; }, 450);
+    }).catch(function () {
+      if (timedOut) {
+        loadingText.textContent = '加载超时，请检查网络';
+      } else {
+        loadingText.textContent = '图片加载失败，请检查网络';
+      }
+      loadingSub.textContent = '';
+      loadingEl.className = 'loading error';
+      retryBtn.hidden = false;
+    });
+  }
+
+  retryBtn.addEventListener('click', boot);
 
   try { best = parseInt(localStorage.getItem('best2048'), 10) || 0; } catch (e) { best = 0; }
   bestEl.textContent = best;
@@ -502,7 +631,7 @@
   }
 
   function move(dir) {
-    if (busy || gameOver) return;
+    if (!ready || busy || gameOver) return;
     var v = DIRS[dir];
     var rows = [0, 1, 2, 3];
     var cols = [0, 1, 2, 3];
@@ -624,9 +753,11 @@
     else move(dy > 0 ? 'down' : 'up');
   }, { passive: true });
 
-  document.getElementById('restart').addEventListener('click', init);
+  document.getElementById('restart').addEventListener('click', function () {
+    if (ready) init();
+  });
 
-  init();
+  boot();
 })();
 </script>
 </body>
